@@ -43,8 +43,8 @@ with it, or ask a follow-up.
 ## Install
 
 ```bash
-git clone https://github.com/azizayan/claude-popup-mac.git
-cd claude-popup-mac
+git clone https://github.com/azizayan/popup-mac.git
+cd popup-mac
 ./scripts/install.sh
 ```
 
