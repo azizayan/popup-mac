@@ -1,4 +1,4 @@
-# Claude Popup
+#Popup
 
 **Select text anywhere on your Mac → ask Claude (or Gemini via Antigravity) → get the answer in a popup.**
 
