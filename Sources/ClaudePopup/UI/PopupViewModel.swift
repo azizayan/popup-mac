@@ -76,7 +76,8 @@ final class PopupViewModel: ObservableObject {
         if !messages.isEmpty {
             return "Ask a follow-up…"
         }
-        return hasSelection ? "Ask Claude about selection…" : "Ask Claude…"
+        let name = Backend.current.displayName
+        return hasSelection ? "Ask \(name) about selection…" : "Ask \(name)…"
     }
 
     func reset(with context: SelectionContext) {

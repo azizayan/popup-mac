@@ -129,7 +129,7 @@ struct PopupView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.accentColor)
 
-                Text("Claude")
+                Text(Backend.current.displayName)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(.primary.opacity(0.85))
 

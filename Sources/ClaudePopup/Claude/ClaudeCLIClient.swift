@@ -2,6 +2,7 @@ import Foundation
 
 enum ClaudeCLIError: Error, LocalizedError, Equatable {
     case binaryNotFound
+    case agyBinaryNotFound
     case launchFailed(String)
     case cliError(String)
     case processFailed(exitCode: Int32, stderr: String)
@@ -10,21 +11,27 @@ enum ClaudeCLIError: Error, LocalizedError, Equatable {
         switch self {
         case .binaryNotFound:
             return "Claude Code CLI not found. Install it (npm install -g @anthropic-ai/claude-code) and sign in, or set CLAUDE_BIN to its path."
+        case .agyBinaryNotFound:
+            return "Antigravity CLI (agy) not found. Install the Antigravity app and sign in, or set AGY_BIN to its path."
         case .launchFailed(let message):
-            return "Failed to launch claude CLI: \(message)"
+            return "Failed to launch the CLI: \(message)"
         case .cliError(let message):
             if message.range(of: "Not logged in", options: .caseInsensitive) != nil
                 || message.range(of: "/login", options: .caseInsensitive) != nil
             {
                 return "Claude Code is not signed in. Open Terminal, run claude, and sign in, then try again."
             }
+            if message.range(of: "Authentication required", options: .caseInsensitive) != nil {
+                return "Antigravity is not signed in. Open the Antigravity app and sign in, then try again."
+            }
             return message
         case .processFailed(let exitCode, let stderr):
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
+            if trimmed.range(of: "Authentication required", options: .caseInsensitive) != nil {
+                return "Antigravity is not signed in. Open the Antigravity app and sign in, then try again."
             }
-            return "Claude CLI exited with status \(exitCode)."
+            if trimmed.isEmpty { return "The CLI exited with status \(exitCode)." }
+            return trimmed
         }
     }
 }
@@ -37,6 +44,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
 
     private let lock = NSLock()
     private var sessionId: String?
+    private var sessionBackend: Backend?
     private var activeProcess: Process?
     private var activeContinuation: AsyncThrowingStream<ClaudeEvent, Error>.Continuation?
     private var activeRequestId: UUID?
@@ -55,6 +63,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
         history: [ChatTurn]
     ) -> AsyncThrowingStream<ClaudeEvent, Error> {
         let requestId = UUID()
+        let backend = Backend.current
         let resumeSessionId: String?
         let previousProcess: Process?
         let previousContinuation: AsyncThrowingStream<ClaudeEvent, Error>.Continuation?
@@ -65,6 +74,11 @@ final class ClaudeCLIClient: ClaudeStreaming {
         activeProcess = nil
         activeContinuation = nil
         activeRequestId = requestId
+
+        if sessionBackend != backend {
+            sessionId = nil
+            sessionBackend = backend
+        }
 
         if !history.isEmpty, let existingSessionId = sessionId {
             resumeSessionId = existingSessionId
@@ -81,7 +95,14 @@ final class ClaudeCLIClient: ClaudeStreaming {
 
         let isFollowUp = resumeSessionId != nil
         let message = Self.buildMessage(prompt: prompt, selection: selection, isFollowUp: isFollowUp)
-        let arguments = Self.buildArguments(message: message, resumeSessionId: resumeSessionId)
+        let arguments: [String]
+        switch backend {
+        case .claude:
+            arguments = Self.buildArguments(message: message, resumeSessionId: resumeSessionId)
+        case .antigravity:
+            let agyMessage = isFollowUp ? message : "\(Self.systemPrompt)\n\n\(message)"
+            arguments = Self.buildAgyArguments(message: agyMessage, conversationId: resumeSessionId)
+        }
 
         return AsyncThrowingStream { continuation in
             let registered: Bool = {
@@ -119,6 +140,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
                 }
                 self.runRequest(
                     requestId: requestId,
+                    backend: backend,
                     arguments: arguments,
                     continuation: continuation
                 )
@@ -163,6 +185,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
 
     private func runRequest(
         requestId: UUID,
+        backend: Backend,
         arguments: [String],
         continuation: AsyncThrowingStream<ClaudeEvent, Error>.Continuation
     ) {
@@ -172,9 +195,18 @@ final class ClaudeCLIClient: ClaudeStreaming {
         }
 
         let loginShellPATH = Self.cachedLoginShellPATH
-        guard let binaryPath = Self.resolveBinaryPath(loginShellPATH: loginShellPATH) else {
-            DebugLog.log("claude: CLI binary not found")
-            finishRequest(requestId: requestId, continuation: continuation, error: ClaudeCLIError.binaryNotFound)
+        let resolvedPath: String?
+        switch backend {
+        case .claude: resolvedPath = Self.resolveBinaryPath(loginShellPATH: loginShellPATH)
+        case .antigravity: resolvedPath = Self.resolveAgyBinaryPath(loginShellPATH: loginShellPATH)
+        }
+        guard let binaryPath = resolvedPath else {
+            DebugLog.log("\(backend.rawValue): CLI binary not found")
+            finishRequest(
+                requestId: requestId,
+                continuation: continuation,
+                error: backend == .claude ? ClaudeCLIError.binaryNotFound : ClaudeCLIError.agyBinaryNotFound
+            )
             return
         }
 
@@ -241,7 +273,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
         func processLineData(_ data: Data) {
             guard isRequestActive(requestId),
                   let line = String(data: data, encoding: .utf8),
-                  let event = StreamParser.parse(line: line)
+                  let event = (backend == .claude ? StreamParser.parse(line: line) : AgyStreamParser.parse(line: line))
             else {
                 return
             }
@@ -260,7 +292,7 @@ final class ClaudeCLIClient: ClaudeStreaming {
                 }
                 if isError {
                     let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let message = trimmed.isEmpty ? "Claude returned an error." : trimmed
+                    let message = trimmed.isEmpty ? "\(backend.displayName) returned an error." : trimmed
                     let error = ClaudeCLIError.cliError(message)
                     terminalError = error
                     if !continuationFinished {
@@ -397,6 +429,54 @@ final class ClaudeCLIClient: ClaudeStreaming {
             arguments.append(contentsOf: ["--resume", resumeSessionId])
         }
         return arguments
+    }
+
+    /// Antigravity CLI arguments. `--mode plan` keeps it read-only (no file edits or
+    /// commands) and `--sandbox` restricts its terminal; `--conversation` continues a chat.
+    static func buildAgyArguments(message: String, conversationId: String?) -> [String] {
+        var arguments = [
+            "-p", message,
+            "--output-format", "stream-json",
+            "--mode", "plan",
+            "--sandbox",
+        ]
+        if let conversationId, !conversationId.isEmpty {
+            arguments.append(contentsOf: ["--conversation", conversationId])
+        }
+        return arguments
+    }
+
+    static func resolveAgyBinaryPath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default,
+        loginShellPATH: String? = nil
+    ) -> String? {
+        let home = fileManager.homeDirectoryForCurrentUser.path
+        var candidates: [String] = []
+        if let envBin = environment["AGY_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envBin.isEmpty {
+            candidates.append((envBin as NSString).expandingTildeInPath)
+        }
+        candidates.append(contentsOf: [
+            "\(home)/.gemini/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ])
+        for pathString in [loginShellPATH, environment["PATH"]].compactMap({ $0 }) {
+            for dir in pathString.split(separator: ":") where !dir.isEmpty {
+                candidates.append("\(dir)/agy")
+            }
+        }
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: candidate, isDirectory: &isDirectory),
+               !isDirectory.boolValue,
+               fileManager.isExecutableFile(atPath: candidate)
+            {
+                return candidate
+            }
+        }
+        return nil
     }
 
     static func resolveBinaryPath(

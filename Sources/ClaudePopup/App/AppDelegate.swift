@@ -91,6 +91,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(askItem)
         self.askClaudeMenuItem = askItem
 
+        let backendItem = NSMenuItem(title: "Answer With", action: nil, keyEquivalent: "")
+        let backendMenu = NSMenu(title: "Answer With")
+        for backend in Backend.allCases {
+            let option = NSMenuItem(
+                title: backend.menuTitle,
+                action: #selector(handleSelectBackendMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            option.target = self
+            option.representedObject = backend.rawValue
+            backendMenu.addItem(option)
+        }
+        backendItem.submenu = backendMenu
+        menu.addItem(backendItem)
+        self.backendMenu = backendMenu
+        syncBackendMenu()
+
         menu.addItem(.separator())
 
         let floatingButtonItem = NSMenuItem(
@@ -136,7 +153,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.statusItem = item
     }
 
+    private var backendMenu: NSMenu?
+
+    private func syncBackendMenu() {
+        let current = Backend.current
+        for item in backendMenu?.items ?? [] {
+            item.state = (item.representedObject as? String) == current.rawValue ? .on : .off
+        }
+    }
+
+    @objc private func handleSelectBackendMenuItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let backend = Backend(rawValue: raw) else { return }
+        Backend.current = backend
+        DebugLog.log("backend: \(backend.rawValue)")
+        syncBackendMenu()
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        syncBackendMenu()
         refreshMenuTitles()
         syncFloatingButtonState()
         if !AXIsProcessTrusted() {
